@@ -1,7 +1,7 @@
 {
   "id": "usage-statusline-remix",
   "name": "用量状态栏 Pro",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "repository": "130040167/codexpp-usage-statusline-remix",
   "remixedFrom": {
     "id": "usage-statusline",
@@ -11,14 +11,16 @@
   "preview": "assets/preview.png",
   "screenshots": [
     "assets/preview.png",
+    "assets/trends.png",
     "assets/details.png"
   ],
-  "description": "在输入框旁查看请求进度、输出速度、Token 用量与缓存命中，按会话调节上下文和提前压缩阈值。底部栏、请求状态栏可独立显示。基于 sueenthear/codexpp-usage-statusline 二创。",
+  "description": "在输入框旁查看实时输出速度、Token 用量和缓存命中趋势。切换最近请求、本轮对话或整个会话，底栏同步更新。查看请求进度，按会话调节上下文和提前压缩阈值。基于 sueenthear/codexpp-usage-statusline 二创。",
   "engines": {
     "codexpp": 1
   },
   "renderer": [
     "statusline.js",
+    "views.js",
     "model-status.js",
     "context.js",
     "main.js"

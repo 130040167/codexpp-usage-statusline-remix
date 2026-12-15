@@ -15,6 +15,10 @@
     codexPlusUsageHost.diagnose = (event, detail) => ctx.call("/diagnostics/log", { event, detail: detail || {} }).catch(() => {});
     codexPlusUsageHost.legacySessionId = () => codexPlus.currentSession().id;
     codexPlusUsageHost.storage = ctx.storage;
+    const views = ctx.storage.get("metricViews", {});
+    codexPlusUsageState.speedScope = views?.speed === "live" ? "live" : "turn";
+    codexPlusUsageState.tokenScope = ["request","turn"].includes(views?.cache) ? views.cache : "session";
+    codexPlusUsageState.charts = { speed: !!views?.speedChart, cache: !!views?.cacheChart };
     codexPlusUsageState.showBottom = ctx.config.showBottom !== false;
     codexPlusUsageState.showRequest = ctx.config.showRequest !== false;
     installRemixContext(ctx);

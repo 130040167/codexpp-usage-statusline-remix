@@ -233,6 +233,7 @@ function createCodexPlusUsageModelStatus(ctx) {
         const current = selectedRequest(requests);
         if (thread && (current || state.liveRequest || state.turnClock && !state.turnClock.ended)) {
           state.liveRequest = current ? { ...current, sampledAt: Date.now() } : null;
+          remixSampleRequest(state.liveRequest);
           codexPlusUsageRender(codexPlusUsageSnapshot(state.cache.get(thread)));
         }
       }
