@@ -5,6 +5,10 @@ export default function modelBilling({ loadGateway = readGateway, query = queryS
   const pending = new Map();
 
   return {
+    async compactUsage({ id }) {
+      const { compactUsage } = await import("./compact-usage.mjs");
+      return compactUsage(id);
+    },
     async billing({ id } = {}) {
       if (typeof id !== "string" || !id || id.length > 128) return null;
       const cached = cache.get(id);

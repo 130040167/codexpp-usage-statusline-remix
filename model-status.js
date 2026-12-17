@@ -149,7 +149,8 @@ function createCodexPlusUsageModelStatus(ctx) {
   }
 
   function describe(expanded) {
-    const request = selectedRequest(requests) || requests[0];
+    const primary = selectedRequest(requests);
+    const request = primary || requests[0];
     const full = text(request?.model || model);
     const recent = codexPlusUsageState.cache.get(thread)?.requests || [];
     const previous = recent.find((entry) => entry.model === full && (!request || (request.relayName && request.relayName === entry.relayName)));
@@ -176,7 +177,7 @@ function createCodexPlusUsageModelStatus(ctx) {
     const endpoint = liveEndpoint !== "--" ? liveEndpoint : endpointFor(previous);
     const others = requests.filter(r => r !== request);
     return {
-      phase, label, detail: meta.join(" · "), error: error ? `上次 ${error}` : "",
+      phase, label: request && !primary ? `其他模型 · ${label}` : label, detail: meta.join(" · "), error: error ? `上次 ${error}` : "",
       parallel: others.length ? `同会话另有 ${others.length} 个请求：${others.map(r => text(r.model) || "未知模型").join("、")}` : "",
       provider, model: full.slice(full.indexOf("/") + 1),
       endpoint, endpointHint: liveEndpoint === "--" && endpoint !== "--" ? "来自同模型已完成的请求" : "",

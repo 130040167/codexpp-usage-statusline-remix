@@ -50,8 +50,9 @@
   const codexPlusUsageWarmupIntervalMs = 2500;
   /** 最近一条 token 事件超过这个时间就认为本轮已经结束，速度值转为淡化显示。 */
   const codexPlusUsageStaleMs = 120000;
-  /** 低于这个窗口的样本无法区分真实解码与上游整块/压缩下发，不能拿来算速度。 */
+  /** 请求总耗时和首字后的采样窗口分别校验。 */
   const codexPlusUsageMinTimingWindowMs = 50;
+  const remixMinDecodeMs = 500;
   /** 单路模型流不可能达到这个量级；超过时按整块回放等异常遥测丢弃。 */
   const codexPlusUsageMaxPlausibleTps = 5000;
   /** 完整 turn 用量只在进入会话和完成后刷新；短时间内虚拟滚动重挂载不必整读 rollout。 */
@@ -311,7 +312,7 @@
     item.setAttribute("aria-controls", popover.id);
     popover.hidden = true;
     popover.setAttribute("role", "dialog");
-    const title = document.createElement(key === "speed" || key === "cache" ? "button" : "div");
+    const title = document.createElement(key === "relay" ? "div" : "button");
     title.className = "codex-plus-usage-popover-title";
     title.id = `${popover.id}-title`;
     popover.setAttribute("aria-labelledby", title.id);
@@ -353,7 +354,7 @@
       const open = group.dataset.usage === key && popover.hidden;
       if (popover.hidden === !open) continue;
       popover.hidden = !open;
-      if (open && (key === "speed" || key === "cache")) remixOpenTrend(codexPlusUsageState.parts[key]);
+      if (open && codexPlusUsageState.parts[key].trend) remixOpenTrend(codexPlusUsageState.parts[key]);
       if (open && key === "relay") codexPlusUsageRenderRelay();
       if (open && key === "speed") {
         remixRenderTurnTime();
@@ -427,7 +428,9 @@
     parts.context.pending.className = "remix-pending";
     parts.context.pending.dataset.pending = "true";
     parts.context.title.append(parts.context.pending);
-    parts.context.threshold = buildRemixThreshold(parts.context.popover);
+    parts.context.reasoning = codexPlusUsagePopoverRow(parts.context.popover,"历史推理估算");
+    parts.context.extra = codexPlusUsagePopoverRow(parts.context.popover,"尚未计入的新增内容");
+    parts.context.threshold = buildRemixThreshold(parts.context);
 
     const compact = document.createElement("button");
     compact.type = "button";
@@ -458,11 +461,12 @@
     };
     actions.append(compact,edit);
     parts.context.popover.append(actions);
+    remixBuildView(parts.context,"context");
     const inside = target => node.contains(target) || codexPlusUsageState.above.contains(target);
 
     const clickHandler = (event) => {
       const target = event.target instanceof Element ? event.target : null;
-      const scopeButton = target?.closest("button[data-token-scope],button[data-speed-scope]");
+      const scopeButton = target?.closest(".codex-plus-usage-scope button");
       if (scopeButton && node.contains(scopeButton)) {
         remixSelectScope(scopeButton);
         return;
@@ -494,8 +498,8 @@
         }
         return;
       }
-      if (!target?.matches("button[data-token-scope],button[data-speed-scope]") || !node.contains(target)) return;
-      const keys = target.dataset.speedScope ? parts.speed.scopeButtons : parts.cache.scopeButtons;
+      if (!target?.matches(".codex-plus-usage-scope button") || !node.contains(target)) return;
+      const keys = parts[target.closest("[data-usage]").dataset.usage].scopeButtons;
       let index = keys.indexOf(target);
       if (event.key === "ArrowRight" || event.key === "ArrowDown") index = (index + 1) % keys.length;
       else if (event.key === "ArrowLeft" || event.key === "ArrowUp") index = (index + keys.length - 1) % keys.length;
@@ -511,7 +515,7 @@
       if (event.type === "blur" || !inside(event.target)) codexPlusUsageOpenPopover(node,"");
     };
     const resize = () => {
-      for (const part of [parts.speed,parts.cache]) {
+      for (const part of [parts.speed,parts.cache,parts.context]) {
         if (!part.popover.hidden) remixFitTrend(part);
       }
     };
@@ -544,7 +548,8 @@
       tokens: custom ? Math.round(size * percent / 100) : limit };
   }
 
-  function buildRemixThreshold(popover) {
+  function buildRemixThreshold(part) {
+    const {popover} = part;
     const panel = document.createElement("div");
     panel.className = "codex-plus-usage-auto";
     const help = "按配置窗口计算，最高为 Codex++ 设置与窗口 90% 中的较低值。调低仅对本会话当前模型生效，正常结束一轮后提前压缩，不能推迟原生压缩。";
@@ -562,6 +567,7 @@
     let setting, draftKey;
     function paint(percent, tokens, custom) {
       output.textContent = `${Number(percent.toFixed(2))}% · ${remixContextK(tokens)}`;
+      part.limitLine = {tokens,size:setting.size,label:output.textContent};
       output.title = `${custom ? "仅本会话" : "跟随 Codex++"} · ${codexPlusUsageFormatNumber(tokens)} / ${codexPlusUsageFormatNumber(setting.size)} tokens\n${help}`;
       input.setAttribute("aria-valuetext",output.textContent);
       input.style.setProperty("--usage-context-fill", `${100 * (input.valueAsNumber - 1) / Math.max(1, Number(input.max) - 1)}%`);
@@ -571,6 +577,7 @@
       const tokens = Math.round(setting.size * input.valueAsNumber / 100);
       if (tokens >= setting.limit) paint(setting.limit * 100 / setting.size, setting.limit, false);
       else paint(input.valueAsNumber, tokens, true);
+      if (!part.trend.hidden) remixDrawTrend(part,null,codexPlusUsageState.tokenUsage.get(codexPlusUsageState.threadId));
     };
     function save(percent) {
       const latest = remixThreshold(codexPlusUsageHost.selection());
@@ -590,6 +597,7 @@
       reset.disabled = !next?.custom;
       input.disabled = !next || next.limit <= next.size / 100;
       if (!next) {
+        part.limitLine = null;
         output.textContent = "--";
         output.title = "当前模型未提供会话阈值";
         input.hidden = true;
@@ -1021,6 +1029,49 @@
     return outputTokens / (elapsedMs / 1000) <= codexPlusUsageMaxPlausibleTps;
   }
 
+  // 首字到结束可能只是一次集中下发。与实时采样使用同一最短观测窗口。
+  function remixCanMeasureDecode(output,ms,first,baseline) {
+    const span = ms-first;
+    if (!Number.isFinite(first) || first < 0 || span < remixMinDecodeMs || !codexPlusUsageTimingSampleIsPlausible(output,span)) return false;
+    // 长时间等首字后集中到达，测到的可能是传输时间。宁可显示可核验的调用均速。
+    if (span < ms * .05 || (span < ms * .2 && output * 1000 / span > 4 * (baseline || 100))) return false;
+    return true;
+  }
+
+  function remixBaseline(requests,model,start=0) {
+    const rates = [];
+    for (let i=start;i<requests.length;i++) {
+      const r = requests[i];
+      if (r.model !== model || !r.success || !r.stream || r.attempts > 1 || !remixCanMeasureDecode(r.usage?.outputTokens,r.durationMs,r.firstTokenMs)) continue;
+      rates.push(r.usage.outputTokens*1000/(r.durationMs-r.firstTokenMs));
+      if (rates.length === 9) break;
+    }
+    if (rates.length < 3) return null;
+    rates.sort((a,b)=>a-b);
+    return rates[Math.floor(rates.length/2)];
+  }
+
+  // 只持久化与会话用量核对过的计时。恢复时按时间和输入、输出再次校验。
+  function remixSaveTimings(threadId,ledger) {
+    const rows = ledger.recent.filter(c=>c.timing).map(({at,input,output,timing:t})=>
+      [at,input,output,t.id,t.end,t.ms,t.first,t.useCall]);
+    if (!rows.length) return;
+    const storage = codexPlusUsageHost.storage;
+    const key = `timings1:${threadId}`;
+    const old = storage.get(key) ?? [];
+    const merged = new Map(old.map(row=>[row[3],row]));
+    for (const row of rows) merged.set(row[3],row);
+    const next = [...merged.values()].sort((a,b)=>a[4]-b[4]).slice(-30);
+    if (JSON.stringify(old) === JSON.stringify(next)) return;
+    storage.set(key,next);
+    const order = storage.get('timingThreads1') ?? [];
+    if (order.at(-1) === threadId) return;
+    const ids = order.filter(id=>id!==threadId);
+    ids.push(threadId);
+    if (ids.length > 32) storage.remove(`timings1:${ids.shift()}`);
+    storage.set('timingThreads1',ids);
+  }
+
   /**
    * 只取真实 turn_id 对应的最近一轮。total_token_usage 是会话累计，不会在换轮时
    * 清零；旧记录或尾部截断缺少轮边界时只用最后一次调用，避免把前几轮混进来。
@@ -1036,24 +1087,44 @@
   }
 
   // 网关没有 turn_id。用同会话的输入、输出和完成时间逐条对齐，不按最近 N 条猜轮次。
-  function remixTurnTiming(ledger, requests) {
-    if (!ledger?.latestTurn) return;
+  function remixTurnTiming(ledger, requests, threadId) {
+    if (!ledger?.calls) return;
     const calls = ledger.calls;
-    const used = new Set(calls.filter(c => c.timing).map(c => c.timing.id));
+    // 本轮汇总只用 calls；匹配计时还要覆盖前几轮留在趋势图中的请求。
+    const candidates = ledger.recent.slice(0, Math.max(0, ledger.recent.length - calls.length)).concat(calls);
+    if (threadId && !ledger.restored) {
+      const rows = codexPlusUsageHost.storage.get(`timings1:${threadId}`) ?? [];
+      ledger.restored = new Map(rows.map(row=>[row[0],row]));
+    }
+    for (const c of ledger.recent) {
+      const row = ledger.restored?.get(c.at);
+      if (!c.timing && row && row[1] === c.input && row[2] === c.output) {
+        const [,,,id,end,ms,first,useCall] = row;
+        c.timing = {id,end,ms,first,useCall};
+        ledger.version++;
+      }
+    }
+    const used = new Set(candidates.filter(c => c.timing).map(c => c.timing.id));
+    let changed = false;
     for (const r of requests) {
-      if (!r.success || !r.usage || !(r.durationMs > 0) || used.has(r.id) || r.timestampMs <= ledger.beforeTurn) continue;
+      if (!r.success || !r.usage || !(r.durationMs > 0) || used.has(r.id)) continue;
       // 工具执行可能推迟 token_count 落盘。以轮次和先后顺序为界，不限为几秒内。
       let match, distance = Infinity;
-      for (const call of calls) {
+      for (const call of candidates) {
         if (call.timing || call.input !== r.usage.inputTokens || call.output !== r.usage.outputTokens) continue;
         const delta = call.at - r.timestampMs;
-        if (delta < 0 || (!Number.isFinite(ledger.beforeTurn) && delta > 120000)) continue;
+        if (delta < 0 || r.timestampMs <= call.beforeTurn || (!Number.isFinite(call.beforeTurn) && delta > 120000)) continue;
         if (delta < distance) { match = call; distance = delta; }
       }
       if (!match) continue;
       used.add(r.id);
-      match.timing = { id:r.id, end:r.timestampMs, ms:r.durationMs, first:r.stream ? r.firstTokenMs : null };
+      match.timing = { id:r.id, end:r.timestampMs, ms:r.durationMs, first:r.stream ? r.firstTokenMs : null, useCall:r.useCall };
+      changed = true;
+      ledger.version++;
     }
+    ledger.matchedIds = used;
+    if (changed && threadId) remixSaveTimings(threadId,ledger);
+    if (!ledger.latestTurn) return;
     const matched = calls.filter(c => c.timing).sort((a,b) => a.timing.end - b.timing.end);
     let modelMs = 0, start = Infinity, tokens = 0, callMs = 0;
     let firstMs = 0, streams = 0, decodeMs = 0, decoded = 0;
@@ -1065,22 +1136,23 @@
       if (!Number.isFinite(first) || first < 0 || first > ms) continue;
       firstMs += first;
       streams++;
-      if (codexPlusUsageTimingSampleIsPlausible(output,ms-first)) { decoded += output; decodeMs += ms-first; }
+      if (!matched[i].timing.useCall && remixCanMeasureDecode(output,ms,first)) { decoded += output; decodeMs += ms-first; }
     }
     ledger.timingTotals = { tokens, callMs, firstMs, streams, decoded, decodeMs };
     ledger.rateHistory = [];
-    let prefixTokens = decoded, prefixMs = decodeMs;
+    const useCall = decoded !== tokens && callMs > 0;
+    let prefixTokens = useCall ? tokens : decoded, prefixMs = useCall ? callMs : decodeMs;
     for (let i = matched.length-1; i >= Math.max(0,matched.length-30) && prefixMs > 0; i--) {
       const {output,timing:{ms,first,end}} = matched[i];
-      ledger.rateHistory.unshift({at:end,values:[prefixTokens*1000/prefixMs]});
-      if (Number.isFinite(first) && first >= 0 && codexPlusUsageTimingSampleIsPlausible(output,ms-first)) {
+      ledger.rateHistory.unshift({at:end,values:[prefixTokens*1000/prefixMs],useCall});
+      if (useCall ? codexPlusUsageTimingSampleIsPlausible(output,ms) : remixCanMeasureDecode(output,ms,first)) {
         prefixTokens -= output;
-        prefixMs -= ms-first;
+        prefixMs -= useCall ? ms : ms-first;
       }
     }
     ledger.timing = {
       modelMs: modelMs || null, partialTiming: matched.length < calls.length,
-      decodeSpeed: decodeMs ? decoded * 1000 / decodeMs : null,
+      decodeSpeed: !useCall && decodeMs ? decoded * 1000 / decodeMs : null,
       callTps: callMs ? tokens * 1000 / callMs : null,
       firstTokenMs: streams ? firstMs / streams : null,
     };
@@ -1153,7 +1225,9 @@
     for (const event of codexPlusUsageLatestTurn(events)) {
       const input = Math.max(0, Number(event.input_tokens) || 0);
       usage.input += input;
-      usage.cached += Math.min(input, Math.max(0, Number(event.cached_input_tokens) || 0));
+      const record = codexPlusUsageTokenRecord(event);
+      if (record.unknownCache) usage.unknownCache = true;
+      usage.cached += record.cached;
       usage.output += Math.max(0, Number(event.output_tokens) || 0);
     }
     usage.uncached = Math.max(0, usage.input - usage.cached);
@@ -1164,9 +1238,11 @@
   function codexPlusUsageTokenRecord(event) {
     if (!event || !Number.isFinite(Number(event.input_tokens)) || !Number.isFinite(Number(event.output_tokens))) return null;
     const input = Math.max(0, Number(event.input_tokens));
-    const cached = Math.min(input, Math.max(0, Number(event.cached_input_tokens) || 0));
+    const raw = event.cached_input_tokens;
+    const known = event.cached_known !== false && event.cached_input_tokens_known !== false && raw != null && Number.isFinite(Number(raw)) && raw >= 0 && raw <= input;
+    const cached = known ? Number(raw) : 0;
     const output = Math.max(0, Number(event.output_tokens));
-    return { input, cached, output, uncached: input - cached, total: input + output };
+    return { input, cached, output, uncached: known ? input - cached : 0, total: input + output, ...(!known && input > 0 ? {unknownCache:true} : {}) };
   }
 
   function codexPlusUsageTokenKey(event) {
@@ -1186,6 +1262,10 @@
       turn = { input: 0, cached: 0, output: 0, uncached: 0, total: 0 };
       ledger.byTurn.set(turnId, turn);
     }
+    if (usage.unknownCache) {
+      ledger.session.unknownCache = (ledger.session.unknownCache || 0) + 1;
+      turn.unknownCache = (turn.unknownCache || 0) + 1;
+    }
     for (const name of ["input", "cached", "output", "uncached", "total"]) {
       ledger.session[name] += usage[name];
       turn[name] += usage[name];
@@ -1200,10 +1280,13 @@
         ledger.timingTotals = null;
       }
       if (Number.isFinite(at)) {
-        const call = {at,...usage};
+        const call = {at,beforeTurn:ledger.beforeTurn,...usage,
+          contextTokens:event.total_tokens ?? usage.total, contextWindow:event.context_window};
         ledger.calls.push(call);
         ledger.recent.push(call);
         if (ledger.recent.length > 30) ledger.recent.shift();
+        ledger.contextHistory.push(call);
+        if (ledger.contextHistory.length > remixContextHistoryLimit) ledger.contextHistory.shift();
       }
       ledger.latest = usage;
       ledger.latestTurn = turnId;
@@ -1238,11 +1321,13 @@
         if (usage.contextUsed !== through + usage.inputTokens + usage.outputTokens) return;
         through = usage.contextUsed;
         totals.input += usage.inputTokens;
+        if (usage.cachedTokensKnown === false || !Number.isFinite(usage.cachedTokens)) return;
         totals.cached += usage.cachedTokens;
         totals.output += usage.outputTokens;
       }
       for (const event of ledger.pending.values()) {
         const delta = codexPlusUsageTokenRecord(event);
+        if (delta.unknownCache) return;
         totals.input += delta.input;
         totals.cached += delta.cached;
         totals.output += delta.output;
@@ -1250,15 +1335,18 @@
     }
     if (totals.input + totals.output !== ledger.session.total) return;
     delete ledger.session.missingHistory;
+    delete ledger.session.unknownCache;
     Object.assign(ledger.session,totals,{uncached:totals.input-totals.cached,partial:false,indexed:true});
     ledger.version++;
     if (codexPlusUsageState.threadId === id) codexPlusUsageRender(codexPlusUsageSnapshot(codexPlusUsageState.cache.get(id)));
   }
 
+  const remixContextHistoryLimit = 100;
+
   function remixEmptyLedger(version) {
     return {
       session: { input: 0, cached: 0, output: 0, uncached: 0, total: 0 },
-      byTurn: new Map(), seen: new Set(), pending: new Map(), recent: [],
+      byTurn: new Map(), seen: new Set(), pending: new Map(), recent: [], contextHistory: [],
       latest: null, latestTurn: "", through: -Infinity, version,
     };
   }
@@ -1275,7 +1363,8 @@
       const event = {
         t: entry.observed_at, turn_id: entry.turn_id,
         cumulative_total: usage.contextUsed || entry.observed_at,
-        input_tokens: usage.inputTokens, cached_input_tokens: usage.cachedTokens,
+        total_tokens: usage.totalTokens, context_window: usage.contextLimit,
+        input_tokens: usage.inputTokens, cached_input_tokens: usage.cachedTokens, cached_known:usage.cachedTokensKnown ?? usage.cachedKnown,
         output_tokens: usage.outputTokens,
       };
       codexPlusUsageAddTokenRecord(ledger, event);
@@ -1296,14 +1385,14 @@
     }
     // Live reads may complete while the full-history read is still in flight.
     codexPlusUsageTokenLive(threadId, [...(previous?.pending?.values() || [])]);
-    if (previous?.latestTurn && previous.latestTurn === ledger.latestTurn) {
-      const known = new Map(previous.calls.map(c => [c.at,c]));
-      for (const call of ledger.calls) {
+    if (previous?.calls && ledger.calls) {
+      const known = new Map([...previous.calls,...previous.recent].map(c => [c.at,c]));
+      for (const call of new Set([...ledger.calls,...ledger.recent])) {
         const old = known.get(call.at);
         if (old?.input === call.input && old.output === call.output) call.timing = old.timing;
       }
     }
-    remixTurnTiming(ledger, codexPlusUsageState.cache.get(threadId)?.requests || []);
+    remixTurnTiming(ledger, codexPlusUsageState.cache.get(threadId)?.requests || [], threadId);
     if (ledger.session.partial) void remixSessionCursor(threadId,ledger,ordered);
     return ledger;
   }
@@ -1394,24 +1483,23 @@
     let { tokens = 0, callMs = 0, firstMs = 0, streams = 0, decoded = 0, decodeMs = 0 } = totals || {};
     const session = { ...ledger?.session };
     const current = { ...turn };
-    const cutoff = Math.max(clock.started, ledger?.latestAt ?? -Infinity);
     const model = requests.length ? codexPlusUsageHost.selection()?.model : null;
     const add = (key, n) => {
       current[key] = (current[key] || 0) + n;
       session[key] = (session[key] || 0) + n;
     };
-    const sample = (output, ms, first) => {
+    const sample = (output, ms, first, useCall) => {
       if (codexPlusUsageTimingSampleIsPlausible(output, ms)) { tokens += output; callMs += ms; }
       if (!Number.isFinite(first) || first < 0 || first > ms) return;
       firstMs += first;
       streams++;
-      if (codexPlusUsageTimingSampleIsPlausible(output, ms-first)) { decoded += output; decodeMs += ms-first; }
+      if (!useCall && remixCanMeasureDecode(output,ms,first)) { decoded += output; decodeMs += ms-first; }
     };
     let provisional = false;
     snapshot.extra = [];
     for (const r of requests) {
-      if (r.timestampMs <= cutoff) break;
-      if (!r.success || !r.usage || !remixModelMatches(model, r.model) || !(r.startedAtMs >= clock.started)) continue;
+      if (r.timestampMs < clock.started) break;
+      if (!remixPendingRequest(r,ledger,clock,model)) continue;
       const { inputTokens: input, outputTokens: output, cachedTokens: cached, cachedTokensKnown } = r.usage;
       if (!Number.isFinite(input) || !Number.isFinite(output)) continue;
       const known = cachedTokensKnown !== false && Number.isFinite(cached) && cached >= 0 && cached <= input;
@@ -1420,7 +1508,6 @@
       snapshot.extra.push(usage);
       if (!snapshot.recentRequest) {
         snapshot.recentRequest = usage;
-        snapshot.recentTiming = {id:r.id,ms:r.durationMs,first:r.stream ? r.firstTokenMs : null,end:r.timestampMs};
       }
       add("input", input);
       add("output", output);
@@ -1429,15 +1516,16 @@
         add("cached", cached);
         add("uncached", input - cached);
       } else {
-        current.unknownCache = session.unknownCache = true;
+        current.unknownCache = (current.unknownCache || 0)+1;
+        session.unknownCache = (session.unknownCache || 0)+1;
       }
-      sample(output, r.durationMs, r.stream ? r.firstTokenMs : null);
+      sample(output, r.durationMs, r.stream ? r.firstTokenMs : null, r.useCall);
       provisional = true;
     }
-    if (live?.phase === "generating" && live.startedAtMs >= cutoff && !requests.some(r => r.id === live.id)) {
+    if (live?.phase === "generating" && live.startedAtMs >= clock.started && !requests.some(r => r.id === live.id) && !ledger?.matchedIds?.has(live.id)) {
       const output = live.estimatedOutputTokens || 0;
       if (output > 0) { add("output", output); add("total", output); }
-      sample(output, live.sampledAt - live.startedAtMs, live.firstTokenMs);
+      sample(output, live.sampledAt - live.startedAtMs, live.firstTokenMs, live.attempts > 1 || live.unreliable);
       snapshot.streaming = true;
       if (output > 0) snapshot.extra.unshift({at:live.sampledAt, input:0, cached:0, output, total:output,streaming:true});
     }
@@ -1448,7 +1536,7 @@
     snapshot.cache = remixHitRate(current);
     snapshot.firstTokenMs = streams ? firstMs / streams : null;
     snapshot.callTps = callMs ? tokens * 1000 / callMs : null;
-    snapshot.decodeSpeed = decodeMs ? decoded * 1000 / decodeMs : null;
+    snapshot.decodeSpeed = decoded === tokens && decodeMs ? decoded * 1000 / decodeMs : null;
     const elapsed = clock.ended ? clock.ms : (snapshot.streaming ? live.sampledAt : Date.now()) - clock.started;
     if (current.output > 0 && elapsed >= 500) snapshot.outputThroughput = current.output * 1000 / elapsed;
     snapshot.speed = snapshot.outputThroughput;
@@ -1477,10 +1565,10 @@
     const active = bundle.threadId === state.threadId;
     const live = active ? state.liveRequest : null;
     const clock = active ? state.turnClock : null;
-    if (!events.length && !bundle.requests?.length && !live && !clock) return null;
+    const ledger = state.tokenUsage.get(bundle.threadId);
+    if (!events.length && !bundle.requests?.length && !live && !clock && !ledger?.latest) return null;
     const latest = events.at(-1) || {};
     const observedAt = Date.parse(latest.t);
-    const ledger = codexPlusUsageState.tokenUsage.get(bundle.threadId);
     const waiting = clock && ledger?.latestTurn !== clock.id && !(ledger?.latestAt > clock.at);
     const outputThroughput = waiting || (ledger?.latestTurn && latest.turn_id !== ledger.latestTurn) ? null : codexPlusUsageRate(events);
     const turnTokens = waiting ? {} : ledger?.byTurn.get(ledger.latestTurn) ?? codexPlusUsageTurnTokens(events);
@@ -1494,6 +1582,7 @@
       requestTokens: codexPlusUsageTokenRecord(latest),
       context: codexPlusUsagePercent(Number(latest.total_tokens), Number(latest.context_window)),
       contextTokens: Number(latest.total_tokens) || 0,
+      contextAt: observedAt,
       stale: Number.isFinite(observedAt) ? Date.now() - observedAt > codexPlusUsageStaleMs : false,
       modelContextWindow: Number(latest.context_window) || 0,
     };
@@ -1505,6 +1594,7 @@
       remixProgress(snapshot, ledger, { id: "", started: live.startedAtMs }, [], live);
     }
     if (active) snapshot.realtime = remixCurrentRequest(snapshot,ledger,clock,live,bundle.requests);
+    if (snapshot.decodeSpeed == null && snapshot.callTps != null) snapshot.callSpeed = snapshot.callTps;
     return snapshot;
   }
 
@@ -1516,8 +1606,43 @@
     const usable = (value) => value !== null && value !== undefined && Number.isFinite(Number(value));
     const round = (value) => String(Math.max(0, Math.round(Number(value))));
     if (usable(snapshot?.decodeSpeed)) return { value: round(snapshot.decodeSpeed), source: "decode" };
+    if (usable(snapshot?.callSpeed)) return { value: round(snapshot.callSpeed), source: "call" };
     if (usable(snapshot?.outputThroughput)) return { value: round(snapshot.outputThroughput), source: "throughput" };
     return { value: "--", source: "none" };
+  }
+
+  const remixCompactHint = "压缩判定用量 = 原生用量 + 历史推理估算 + 尚未计入的新增内容（如工具输出）";
+
+  function remixCompactFormula(row) {
+    if (!row) return `暂无匹配的判定记录\n${remixCompactHint}`;
+    const numbers = [row.native,row.reasoning,row.extra].map(codexPlusUsageFormatNumber).join(" + ");
+    const sum = row.native + row.reasoning + row.extra;
+    const source = row.actual ? "实际压缩判定用量（Codex 日志）" : "压缩判定估算（无匹配日志）";
+    return `${source}：${codexPlusUsageFormatNumber(row.total)} tokens\n${remixCompactHint}\n${numbers} = ${codexPlusUsageFormatNumber(sum)}${sum !== row.total ? "（复算值，以日志为准）" : ""}`;
+  }
+
+  async function remixReadCompact(state,ledger,at) {
+    const id = state.threadId;
+    ledger.compactPending = true;
+    ledger.compactAt = at;
+    try {
+      const rows = await codexPlusUsageHost.compactUsage(id);
+      if (!state.running || state.tokenUsage.get(id) !== ledger) return;
+      const byTime = new Map(rows.map(r=>[r.at,r]));
+      ledger.compactRow = byTime.get(at);
+      ledger.compactPoints = ledger.contextHistory.map(({at,contextWindow,contextTokens})=>{
+        const r = byTime.get(at);
+        return {at,contextWindow,reading:r?.native === contextTokens && r.window === contextWindow ? r : null};
+      });
+    } catch (error) {
+      codexPlusUsageDiagnoseOnce("compact_usage_read_failed",error.name,{errorName:error.name,message:error.message});
+      ledger.compactRow = null;
+      ledger.compactPoints = [];
+    } finally {
+      ledger.compactPending = false;
+    }
+    ledger.version++;
+    if (state.running && state.threadId === id) codexPlusUsageRender(codexPlusUsageSnapshot(state.cache.get(id)));
   }
 
   /** `snapshot` 为 null 时渲染占位符：会话已确定但还没有第一条 token 事件。 */
@@ -1544,8 +1669,15 @@
     const selectedScope = codexPlusUsageState.tokenScope;
     const scopedTokens = codexPlusUsageScopedTokens(ledger, snapshot, selectedScope);
     const cache = remixHitLabel(remixHitRate(scopedTokens));
-    const context = snapshot?.context == null ? "--" : snapshot.context < 100 && snapshot.context >= 99.5
-      ? ">99%" : `${Math.round(snapshot.context)}%`;
+    const compactView = state.contextScope === "compact";
+    if (compactView && ledger && Number.isFinite(snapshot?.contextAt) && !ledger.compactPending && ledger.compactAt !== snapshot.contextAt) {
+      void remixReadCompact(state,ledger,snapshot.contextAt);
+    }
+    const row = ledger?.compactRow;
+    const reading = row && row.at === snapshot?.contextAt && row.native === snapshot.contextTokens && row.window === snapshot.modelContextWindow ? row : null;
+    const used = compactView ? reading?.total : snapshot?.contextTokens;
+    const percent = compactView ? codexPlusUsagePercent(used,snapshot?.modelContextWindow) : snapshot?.context;
+    const context = percent == null ? "--" : percent < 100 && percent >= 99.5 ? ">99%" : `${Math.round(percent)}%`;
     const turnTokens = scopedTokens || {};
     const contextWindow = snapshot?.modelContextWindow || 0;
     const current = codexPlusUsageHost.selection();
@@ -1556,14 +1688,15 @@
     remixRenderTurnTime();
     // 指纹一样就不写 DOM：每秒一次无意义赋值会让 Codex 的 MutationObserver 空转。
     const fingerprint = [state.threadId, state.speedScope, selectedScope, ledger?.version, speed, speedDisplay.source, firstToken, callTps, snapshot?.partialTiming, outputThroughput, cache, turnTokens.total, turnTokens.unknownCache, snapshot?.provisional, snapshot?.streaming, context, contextWindow, snapshot?.contextTokens, turnTokens.input, turnTokens.cached, turnTokens.output, selection?.model, target, pending, threshold?.tokens, threshold?.size, threshold?.limit, stats?.at, stats?.ms, stats?.output, stats?.phase, ledger?.timing?.modelMs].join("|");
-    if (fingerprint === codexPlusUsageState.lastFingerprint) return;
+    if (fingerprint === codexPlusUsageState.lastFingerprint && parts.context.activeScope === state.contextScope) return;
     codexPlusUsageState.lastFingerprint = fingerprint;
 
     parts.speed.value.textContent = text.speed(speed);
     parts.cache.hit.textContent = cache;
     parts.cache.amount.textContent = `${codexPlusUsageFormatCompact(turnTokens.total)} tok`;
     parts.context.value.textContent = text.context(context);
-    const speedLabel = liveMode ? stats?.phase === "done" ? "最近速度" : "实时速度"
+    const speedLabel = speedDisplay.source === "call" ? stats?.previous ? "最近调用均速" : "调用均速"
+      : liveMode ? stats?.phase === "done" || stats?.previous ? "最近速度" : "实时速度"
       : speedDisplay.source === "throughput" ? "输出吞吐" : "输出速度";
     const speedScope = liveMode ? stats?.phase === "done" ? "最近请求" : "实时" : "本轮对话";
     parts.speed.item.setAttribute("aria-label", `会话统计，${speedScope}，${speedLabel} ${text.speed(speed)}`);
@@ -1572,7 +1705,8 @@
     const scopeNote = [turnTokens.missingHistory ? "历史明细不完整，仅显示会话总量" : turnTokens.partial ? "历史明细不完整，仅统计可读取的记录" : turnTokens.indexed ? "已核对本机会话用量索引" : "", selectedScope === "request" ? "最近一次已返回用量的请求" : liveNote].filter(Boolean).join(" · ");
     parts.cache.item.title = [scopeLabel,`${codexPlusUsageFormatNumber(turnTokens.total)} tokens`, `缓存命中 ${cache}`,scopeNote].filter(Boolean).join(" · ");
     parts.cache.item.setAttribute("aria-label", parts.cache.item.title);
-    const actual = contextWindow ? `${codexPlusUsageFormatNumber(snapshot.contextTokens)} / ${codexPlusUsageFormatNumber(contextWindow)} tokens` : "暂无上下文记录";
+    const actual = compactView ? (ledger?.compactPending ? "正在读取压缩判定用量" : remixCompactFormula(reading))
+      : contextWindow ? `${codexPlusUsageFormatNumber(snapshot.contextTokens)} / ${codexPlusUsageFormatNumber(contextWindow)} tokens` : "暂无上下文记录";
     const future = pending ? `下次发送 · ${codexPlusUsageFormatNumber(target)} tokens（待确认）` : "";
     parts.context.window.textContent = target ? `· ${codexPlusUsageFormatCompact(target)}` : "";
     parts.context.window.dataset.pending = String(pending);
@@ -1581,12 +1715,14 @@
     parts.context.pending.setAttribute("aria-label", future);
     parts.context.pending.hidden = !pending;
     parts.context.item.title = [actual, future].filter(Boolean).join("\n");
-    parts.context.item.setAttribute("aria-label", `上下文占用，${context}，${parts.context.item.title}`);
+    const contextLabel = !compactView ? "上下文已用" : reading && !reading.actual ? "判定估算" : "压缩判定";
+    parts.context.item.setAttribute("aria-label", `${contextLabel}，${context}，${parts.context.item.title}`);
     parts.context.edit.disabled = !selection?.threadId;
     parts.context.edit.title = selection?.threadId ? "调节本会话的上下文窗口" : "当前会话或模型不支持修改窗口";
     parts.speed.titleValue.textContent = `${speedLabel} ${text.speed(speed)}`;
     parts.speed.item.title = [speedScope, speedLabel, text.speed(speed), liveMode ? stats?.note : liveNote].filter(Boolean).join(" · ");
-    parts.speed.titleValue.title = liveMode ? stats?.note || "等待请求数据" : [speedDisplay.source === "throughput" ? "缺少有效生成时长，显示本轮输出吞吐，包含工具耗时"
+    parts.speed.titleValue.title = liveMode ? stats?.note || "等待请求数据" : [speedDisplay.source === "call" ? "缺少可靠的生成时长，按本轮有效请求的总输出 ÷ 请求总时长计算，含首字等待"
+      : speedDisplay.source === "throughput" ? "缺少有效生成时长，显示本轮输出吞吐，包含工具耗时"
       : "本轮有效流式请求的总输出 ÷ 扣除首字等待后的生成时间" + (snapshot?.partialTiming ? "（仅统计已匹配请求）" : ""), liveNote].filter(Boolean).join(" · ");
     parts.speed.popoverRows.ttft.textContent = firstToken;
     parts.speed.popoverRows.callTps.textContent = callTps == null ? "--" : `${callTps} tok/s`;
@@ -1599,6 +1735,15 @@
     parts.cache.titleValue.textContent = `${codexPlusUsageFormatNumber(turnTokens.total)} tok`;
     remixUpdateView(parts.speed,state.speedScope);
     remixUpdateView(parts.cache,selectedScope);
+    remixUpdateView(parts.context,state.contextScope);
+    parts.context.reasoning.parentElement.style.display = compactView ? "" : "none";
+    parts.context.extra.parentElement.style.display = compactView ? "" : "none";
+    parts.context.extra.textContent = reading ? `+ ${remixContextK(reading.extra)}` : "--";
+    parts.context.extra.parentElement.title = reading
+      ? `原生用量尚未包含的新增内容（如工具输出），估算为 ${codexPlusUsageFormatNumber(reading.extra)} tokens。压缩判定已考虑这部分。\n${actual}`
+      : actual;
+    parts.context.reasoning.textContent = reading ? `+ ${remixContextK(reading.reasoning)}` : "--";
+    parts.context.reasoning.parentElement.title = `根据前几轮的推理记录长度估算，已计入时不再加。\n${actual}`;
     parts.cache.titleLabel.textContent = scopeLabel;
     parts.cache.titleValue.title = scopeNote;
     for (const value of Object.values(parts.cache.popoverRows)) {
@@ -1609,17 +1754,18 @@
     parts.cache.popoverRows.input.textContent = `${codexPlusUsageFormatNumber(hideCache ? undefined : turnTokens.uncached)} tok`;
     parts.cache.popoverRows.cached.textContent = `${codexPlusUsageFormatNumber(hideCache ? undefined : turnTokens.cached)} tok`;
     parts.cache.popoverRows.output.textContent = `${codexPlusUsageFormatNumber(turnTokens.missingHistory ? undefined : turnTokens.output)} tok`;
-    for (const part of [parts.speed,parts.cache]) {
+    parts.context.threshold(threshold);
+    for (const part of [parts.speed,parts.cache,parts.context]) {
       if (!part.popover.hidden && !part.trend.hidden) remixDrawTrend(part,snapshot,ledger);
     }
-    parts.context.titleLabel.textContent = `上下文已用 ${context}`;
-    parts.context.titleValue.textContent = contextWindow ? `${remixContextK(snapshot.contextTokens)} / ${remixContextK(contextWindow)}` : "--";
+    parts.context.titleLabel.textContent = `${contextLabel} ${context}`;
+    parts.context.titleValue.textContent = contextWindow && used != null ? `${remixContextK(used)} / ${remixContextK(contextWindow)}` : "--";
     parts.context.titleValue.title = actual;
-    parts.context.threshold(threshold);
     if (parts.ring) {
-      const filled = snapshot?.context == null ? 0 : (snapshot.context / 100) * codexPlusUsageRingCircumference;
+      const filled = percent == null ? 0 : (percent / 100) * codexPlusUsageRingCircumference;
       parts.ring.setAttribute("stroke-dasharray", `${filled.toFixed(2)} ${codexPlusUsageRingCircumference}`);
       parts.context.titleIcon.lastElementChild.setAttribute("stroke-dasharray",parts.ring.getAttribute("stroke-dasharray"));
+      codexPlusUsageHost.syncRing?.();
     }
     node.setAttribute("aria-label", text.aria);
   }
@@ -1929,9 +2075,16 @@
     // 本会话最近一组可计算的速度样本，避免轮次刚结束时 TPS 跳成 `--`。
     const old = previous?.requests || [];
     const requests = incomingRequests.length && (incomingRequests.length !== old.length ||
-      incomingRequests.some((r,i) => r.id !== old[i].id)) ? incomingRequests : old;
+      incomingRequests.some((r,i) => r.id !== old[i].id || r.durationMs !== old[i].durationMs || r.firstTokenMs !== old[i].firstTokenMs || r.usage?.outputTokens !== old[i].usage?.outputTokens)) ? incomingRequests : old;
+    if (requests !== old) {
+      for (const [index,r] of requests.entries()) {
+        if (!r.success || !r.usage) continue;
+        const baseline = remixBaseline(requests,r.model,index+1);
+        r.useCall = !r.stream || r.attempts > 1 || !remixCanMeasureDecode(r.usage.outputTokens,r.durationMs,r.firstTokenMs,baseline);
+      }
+    }
     const ledger = codexPlusUsageState.tokenUsage.get(threadId);
-    if (requests !== old || ledger?.version !== previous?.timingVersion) remixTurnTiming(ledger, requests);
+    if (requests !== old || ledger?.version !== previous?.timingVersion) remixTurnTiming(ledger, requests, threadId);
     codexPlusUsageState.cache.delete(threadId);
     codexPlusUsageState.cache.set(threadId, { ...bundle, requests, timingVersion:ledger?.version, events: bundle.events.length ? bundle.events.slice(-24) : previous?.events || [] });
     if (codexPlusUsageState.cache.size > 32) {

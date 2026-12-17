@@ -22,7 +22,8 @@ function installRemixContext(ctx) {
     return Number.isSafeInteger(value) && value > 0 ? value : null;
   };
   const nativeAction = '[data-remix-context-target="native"]';
-  const targets = nativeAction;
+  const compactAction = '[data-remix-context-target="compact"]';
+  const targets = `${nativeAction},${compactAction}`;
   const detailsTrigger = '#codex-plus-usage-remix button[data-usage="context"]';
   const native = `[data-codex-composer-root] span:is([role="img"],${nativeAction}):is([aria-label^="上下文用量"],[aria-label^="Context usage"],[aria-label^="Context window"],[aria-label^="Context used"])`;
   const modelTrigger = '[data-composer-navigation-target="reasoning"]';
@@ -156,6 +157,39 @@ function installRemixContext(ctx) {
       showError(reason);
     });
   };
+  // 保留 React 的原生节点和提示。判定视图仅在同一位置展示独立触发器。
+  let compactRing;
+  const syncRing = () => {
+    const state = codexPlusUsageState;
+    const part = state.parts?.context;
+    const root = part?.item.closest('[data-codex-composer-root]');
+    const source = root?.querySelector(nativeAction);
+    const marker = root?.querySelector('[data-above-composer-conversation-id]')?.dataset.aboveComposerConversationId;
+    if (!source || !state.threadId || state.contextScope !== 'compact' ||
+        (marker && marker !== state.threadId) || api.read()?.threadId !== state.threadId) {
+      compactRing?.remove();
+      return;
+    }
+    if (!compactRing) {
+      compactRing = make('button',source.className);
+      compactRing.type = 'button';
+      compactRing.dataset.remixContextTarget = 'compact';
+      compactRing.setAttribute('aria-haspopup','dialog');
+      const icon = part.titleIcon.cloneNode(true);
+      icon.style.cssText = 'width:12px;height:12px';
+      compactRing.append(icon);
+    }
+    if (source.nextElementSibling !== compactRing) source.after(compactRing);
+    const arc = compactRing.firstElementChild.lastElementChild;
+    const dash = state.parts.ring.getAttribute('stroke-dasharray');
+    if (dash && arc.getAttribute('stroke-dasharray') !== dash) arc.setAttribute('stroke-dasharray',dash);
+    const hint = `${part.titleLabel.textContent} · ${part.titleValue.textContent}\n${part.item.title}`;
+    if (compactRing.title !== hint) {
+      compactRing.title = hint;
+      compactRing.setAttribute('aria-label',part.item.getAttribute('aria-label'));
+    }
+  };
+  codexPlusUsageHost.syncRing = syncRing;
   const restoreNative = (ring) => {
     ring.removeAttribute('data-remix-context-target');
     ring.setAttribute('role', 'img');
@@ -205,6 +239,7 @@ function installRemixContext(ctx) {
       if (ring.getAttribute('role') !== 'button') ring.setAttribute('role', 'button');
     }
     codexPlusUsageRender(codexPlusUsageSnapshot(codexPlusUsageState.cache.get(codexPlusUsageState.threadId)));
+    syncRing();
     if (panel) {
       if (!current || !anchor.isConnected || !anchor.matches(`${targets},${detailsTrigger}`)) close();
       else updatePanel?.(current);
@@ -214,7 +249,10 @@ function installRemixContext(ctx) {
   ctx.effect(() => {
     const style = make('style'); style.id = 'codex-plus-ext-usage-statusline-remix-style';
     style.textContent = `
-      ${nativeAction}{cursor:pointer;border-radius:4px;min-inline-size:20px;min-block-size:20px}
+      ${targets}{cursor:pointer;border-radius:4px;min-inline-size:20px;min-block-size:20px}
+      ${nativeAction}:has(+ ${compactAction}){display:none!important}
+      ${compactAction}{display:inline-flex;align-items:center;justify-content:center;border:0;padding:0;background:none;vertical-align:middle}
+      ${compactAction}:hover{background:var(--color-token-bg-tertiary,rgba(127,127,127,.14))}
       ${nativeAction}:hover,.remix-context-reset:hover,.remix-context-cancel:hover{background:var(--color-token-bg-tertiary,var(--codex-plus-bg-hover,rgba(127,127,127,.14)))}
       #remix-context-panel{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(420px,92vw);height:fit-content;max-height:calc(100vh - 24px);padding:0;border:0;border-radius:var(--radius-3xl,25px);color:var(--color-text,var(--color-token-text-primary));background:color-mix(in oklab,var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated)) 90%,transparent);box-shadow:0 0 0 .5px var(--color-border,var(--codex-plus-border)),var(--shadow-lg,0 4px 8px -2px #0002);backdrop-filter:blur(24px);font:inherit;overflow:auto}
       .remix-context-panel::backdrop{background:rgba(0,0,0,.20)}
@@ -233,6 +271,8 @@ function installRemixContext(ctx) {
     return () => {
       modelObserver.disconnect();
       close();
+      compactRing?.remove();
+      delete codexPlusUsageHost.syncRing;
       document.querySelectorAll(nativeAction).forEach(restoreNative);
       style.remove();
     };
