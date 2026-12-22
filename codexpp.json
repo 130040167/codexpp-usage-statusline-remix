@@ -1,7 +1,7 @@
 {
   "id": "usage-statusline-remix",
   "name": "用量状态栏 Pro",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "repository": "130040167/codexpp-usage-statusline-remix",
   "remixedFrom": {
     "id": "usage-statusline",

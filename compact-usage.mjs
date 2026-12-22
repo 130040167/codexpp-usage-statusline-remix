@@ -22,7 +22,8 @@ function item(state, q) {
     state.reasoning += Math.ceil(Math.max(0, Math.floor(q.encrypted_content.length * 3 / 4) - 650) / 4);
   }
   if (q.type === "function_call_output" && typeof q.output === "string") {
-    state.extra += Math.ceil((Buffer.byteLength(q.output) + q.call_id.length) / 4);
+    // 部分工具输出没有 call_id，仍要计入输出正文。
+    state.extra += Math.ceil((Buffer.byteLength(q.output) + (q.call_id?.length ?? 0)) / 4);
   }
 }
 
